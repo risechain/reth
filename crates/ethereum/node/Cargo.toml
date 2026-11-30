@@ -128,6 +128,8 @@ account-ext = [
     "reth-trie-common/account-ext",
 ]
 jit = ["reth-evm-ethereum/jit"]
+# Executes Osaka blocks with risevm instead of evm2.
+risevm = ["reth-evm-ethereum/risevm"]
 asm-keccak = [
     "alloy-primitives/asm-keccak",
     "reth-node-core/asm-keccak",

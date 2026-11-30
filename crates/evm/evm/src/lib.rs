@@ -23,7 +23,7 @@ use reth_primitives_traits::{
 
 pub use evm2::{
     debug_unreachable,
-    evm::{Database, DynDatabase},
+    evm::{Database, Db, DynDatabase},
 };
 
 /// Cached database adapters for payload building.
@@ -170,6 +170,8 @@ pub trait EvmEnv: Debug + Clone + Send + Sync + 'static {
 mod engine;
 #[cfg(feature = "std")]
 pub use engine::{ConfigureEngineEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple};
+mod external;
+pub use external::{ExternalBlockBuilder, ExternalBlockExecution};
 mod sender_recovery;
 pub use sender_recovery::SenderRecoveryCache;
 
@@ -496,6 +498,30 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
             let _ = db;
             crate::execute::UnsupportedExecutor::default()
         }
+    }
+
+    /// Starts executing a block with an executor that is not built from
+    /// [`Self::BlockExecutorFactory`], or returns `None` to leave the block to the factory's.
+    ///
+    /// `db` reads the parent block's state. `evm_env` and `ctx` describe the block, exactly as the
+    /// factory's executor would receive them. [`BasicBlockExecutor`], the engine's block
+    /// validation and the Ethereum payload builder call this before building an evm2 executor;
+    /// the default executes nothing externally.
+    #[cfg(feature = "std")]
+    #[expect(clippy::type_complexity)]
+    fn external_block_execution<'a>(
+        &'a self,
+        db: alloc::boxed::Box<dyn DynDatabase + 'a>,
+        evm_env: &EvmEnvFor<Self>,
+        ctx: &ExecutionCtxFor<'_, Self>,
+    ) -> Option<
+        Result<
+            alloc::boxed::Box<dyn ExternalBlockExecution<Self::Primitives> + 'a>,
+            BlockExecutionError,
+        >,
+    > {
+        let _ = (db, evm_env, ctx);
+        None
     }
 
     /// Creates a block executor for the given block.

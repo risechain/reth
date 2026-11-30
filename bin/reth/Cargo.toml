@@ -101,12 +101,15 @@ default = [
     "gmp",
     "min-trace-logs",
     "portable",
+    "risevm",
 ]
 
 jit = [
     "reth-ethereum-cli/jit",
     "reth-node-ethereum/jit",
 ]
+# Executes Osaka blocks with risevm instead of evm2.
+risevm = ["reth-node-ethereum/risevm"]
 gmp = [
     "reth-ethereum-cli/gmp",
     "reth-node-ethereum/gmp",

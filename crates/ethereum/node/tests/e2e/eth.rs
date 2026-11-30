@@ -517,6 +517,29 @@ async fn test_share_sparse_trie_with_payload_builder() -> eyre::Result<()> {
 /// Note: Trie structure reuse is currently disabled due to pruning creating blinded
 /// nodes. The preserved trie's allocations are still reused to reduce memory overhead,
 /// but the trie is cleared between blocks.
+/// Tests that Osaka blocks with random transactions, built by the payload builder, are accepted by
+/// the engine (newPayload returns VALID).
+///
+/// With the `risevm` feature the engine validates Osaka blocks with risevm while the payload
+/// builder still builds them with evm2, so this checks that both agree on receipts, gas and the
+/// state root.
+#[tokio::test]
+async fn test_osaka_blocks_with_random_transactions() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, _) =
+        EthereumNode::test_setup_for(EthereumHardfork::Osaka).build_single().await?;
+    let mut rng = rand::rng();
+
+    let num_blocks = 5;
+    advance_with_random_transactions(&mut node, num_blocks, &mut rng, true).await?;
+
+    let best_block = node.inner.provider.best_block_number()?;
+    assert_eq!(best_block, num_blocks as u64, "Expected {} blocks, got {}", num_blocks, best_block);
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_sparse_trie_reuse_across_blocks() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();

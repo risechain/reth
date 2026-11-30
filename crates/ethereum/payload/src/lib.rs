@@ -8,8 +8,8 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use alloy_consensus::Transaction;
-use alloy_primitives::U256;
+use alloy_consensus::{transaction::Recovered, Transaction};
+use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
 use reth_basic_payload_builder::{
@@ -19,20 +19,22 @@ use reth_basic_payload_builder::{
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::ConsensusError;
-use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
+use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
     database::StateProviderDatabase,
     execute::{
-        BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor, BlockValidationError,
+        BlockAssembler, BlockBuilder, BlockBuilderOutcome, BlockExecutionError,
+        BlockExecutionOutput, BlockExecutor, BlockExecutorFactory, BlockValidationError, GasOutput,
     },
-    ConfigureEvm, EvmEnv, NextBlockEnvAttributes, OnStateHook,
+    ConfigureEvm, Db, DynDatabase, EvmEnv, EvmEnvFor, ExecutorTx, ExternalBlockBuilder,
+    ExternalBlockBuilderFor, NextBlockEnvAttributes, OnStateHook, StateUpdate,
 };
 use reth_evm_ethereum::EthEvmConfig;
 use reth_execution_cache::{CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider};
 use reth_payload_builder::{BlobSidecars, EthBuiltPayload};
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::PayloadAttributes as _;
-use reth_primitives_traits::transaction::error::InvalidTransactionError;
+use reth_primitives_traits::{transaction::error::InvalidTransactionError, SealedHeader};
 use reth_storage_api::{EvmStateProvider, StateProvider, StateProviderFactory};
 use reth_transaction_pool::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
@@ -201,7 +203,7 @@ where
         "building payload"
     );
 
-    let cached_db = cached_reads.as_db_mut(state);
+    let mut cached_db = cached_reads.as_db_mut(state);
     let evm_config = evm_config.with_jit_support();
     let stream_state_updates = state_root_handle.is_some() && !skip_state_root;
     let next_block_env_attributes = NextBlockEnvAttributes {
@@ -214,16 +216,34 @@ where
         extra_data: builder_config.extra_data.clone(),
         slot_number: attributes.slot_number(),
     };
-    let mut builder = evm_config
-        .builder_for_next_block(cached_db, &parent_header, next_block_env_attributes)
+    let evm_env = evm_config
+        .next_evm_env(&parent_header, &next_block_env_attributes)
         .map_err(PayloadBuilderError::other)?;
-    if is_amsterdam {
-        builder.executor_mut().enable_block_access_list_builder();
-    }
-    let base_fee = builder.evm_env().block_base_fee();
-    let blob_fee = blob_params.as_ref().map(|_| builder.evm_env().block_blob_base_fee());
-    let separate_block_gas = builder.evm_env().uses_separate_block_gas();
-    let regular_gas_limit_cap = builder.evm_env().regular_gas_limit_cap();
+    let base_fee = evm_env.block_base_fee();
+    let blob_fee = blob_params.as_ref().map(|_| evm_env.block_blob_base_fee());
+    let separate_block_gas = evm_env.uses_separate_block_gas();
+    let regular_gas_limit_cap = evm_env.regular_gas_limit_cap();
+
+    // External executions build no block access list, so Amsterdam blocks always build on evm2.
+    let mut builder = if !is_amsterdam &&
+        let Some(builder) = external_block_builder(
+            &evm_config,
+            Box::new(Db::new(&mut cached_db)),
+            &parent_header,
+            evm_env,
+            next_block_env_attributes.clone(),
+        )? {
+        debug!(target: "payload_builder", id = %payload_id, "building payload with external executor");
+        PayloadBlockBuilder::External(builder)
+    } else {
+        let mut builder = evm_config
+            .builder_for_next_block(cached_db, &parent_header, next_block_env_attributes)
+            .map_err(PayloadBuilderError::other)?;
+        if is_amsterdam {
+            builder.executor_mut().enable_block_access_list_builder();
+        }
+        PayloadBlockBuilder::Evm2(builder)
+    };
 
     // If we have a state-root task, wire a state hook that streams per-tx state diffs.
     let use_state_root_task =
@@ -511,4 +531,102 @@ where
         .with_sidecars(blob_sidecars);
 
     Ok(BuildOutcome::Better { payload, cached_reads })
+}
+
+/// Starts building the next block on an external execution, or returns `None` when
+/// [`ConfigureEvm::external_block_execution`] leaves the block to evm2.
+fn external_block_builder<'a, EvmConfig>(
+    evm_config: &'a EvmConfig,
+    db: Box<dyn DynDatabase + 'a>,
+    parent: &'a SealedHeader,
+    evm_env: EvmEnvFor<EvmConfig>,
+    attributes: NextBlockEnvAttributes,
+) -> Result<Option<ExternalBlockBuilderFor<'a, EvmConfig>>, PayloadBuilderError>
+where
+    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+{
+    let ctx = evm_config
+        .context_for_next_block(parent, attributes)
+        .map_err(PayloadBuilderError::other)?;
+    let Some(execution) = evm_config.external_block_execution(db, &evm_env, &ctx) else {
+        return Ok(None)
+    };
+    let execution = execution.map_err(PayloadBuilderError::evm)?;
+    Ok(Some(ExternalBlockBuilder::new(
+        execution,
+        evm_env,
+        ctx,
+        parent,
+        evm_config.block_assembler(),
+    )))
+}
+
+/// The builder of a payload's block: an evm2 [`BlockBuilder`], or an [`ExternalBlockBuilder`] for
+/// blocks [`ConfigureEvm::external_block_execution`] takes.
+enum PayloadBlockBuilder<B, E> {
+    Evm2(B),
+    External(E),
+}
+
+impl<'a, B, F, Assembler>
+    PayloadBlockBuilder<B, ExternalBlockBuilder<'a, F, Assembler, EthPrimitives>>
+where
+    B: BlockBuilder<Primitives = EthPrimitives>,
+    Recovered<TransactionSigned>: ExecutorTx<B::Executor>,
+    F: BlockExecutorFactory<Transaction = TransactionSigned, Receipt = Receipt> + 'a,
+    Assembler: BlockAssembler<F, Block = Block>,
+{
+    /// Sets the hook that receives the block's state changes. Returns `true` if it was installed.
+    fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
+        match self {
+            Self::Evm2(builder) => builder.set_state_hook(hook),
+            Self::External(builder) => {
+                builder.set_state_hook(hook);
+                true
+            }
+        }
+    }
+
+    /// Applies the block's pre-execution changes, which an external execution applied when it
+    /// started.
+    fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        match self {
+            Self::Evm2(builder) => builder.apply_pre_execution_changes(),
+            Self::External(_) => Ok(()),
+        }
+    }
+
+    fn execute_transaction(
+        &mut self,
+        tx: Recovered<TransactionSigned>,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        match self {
+            Self::Evm2(builder) => builder.execute_transaction(tx),
+            Self::External(builder) => builder.execute_transaction(tx),
+        }
+    }
+
+    fn finish(
+        self,
+        state_provider: impl StateProvider,
+        state_root_precomputed: Option<(B256, TrieUpdates)>,
+    ) -> Result<BlockBuilderOutcome<EthPrimitives>, BlockExecutionError> {
+        match self {
+            Self::Evm2(builder) => builder.finish(state_provider, state_root_precomputed),
+            Self::External(builder) => builder.finish(state_provider, state_root_precomputed),
+        }
+    }
+
+    fn finish_with_state_root(
+        self,
+        state_provider: impl StateProvider,
+        state_root: impl FnOnce(
+            &BlockExecutionOutput<Receipt>,
+        ) -> Result<Option<(B256, TrieUpdates)>, BlockExecutionError>,
+    ) -> Result<BlockBuilderOutcome<EthPrimitives>, BlockExecutionError> {
+        match self {
+            Self::Evm2(builder) => builder.finish_with_state_root(state_provider, state_root),
+            Self::External(builder) => builder.finish_with_state_root(state_provider, state_root),
+        }
+    }
 }

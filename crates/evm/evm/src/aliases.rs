@@ -44,3 +44,12 @@ pub type BlockExecutorFor<'a, Evm> =
 #[cfg(feature = "std")]
 pub type TxExecutionResultFor<'a, Evm> =
     <BlockExecutorFor<'a, Evm> as crate::BlockExecutor>::TransactionResultWithState;
+
+/// Helper to access the block builder for the configured external block execution.
+#[cfg(feature = "std")]
+pub type ExternalBlockBuilderFor<'a, Evm> = crate::ExternalBlockBuilder<
+    'a,
+    <Evm as ConfigureEvm>::BlockExecutorFactory,
+    <Evm as ConfigureEvm>::BlockAssembler,
+    <Evm as ConfigureEvm>::Primitives,
+>;

@@ -453,6 +453,9 @@ evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076
 evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47", default-features = false }
 evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47", default-features = false }
 
+# risevm: executes Osaka blocks in place of evm2 behind `reth-evm-ethereum/risevm`.
+risevm = { git = "ssh://git@github.com/risechain/risevm.git", rev = "c114eff45e824116429d92a1f32e390e32a63d6a" }
+
 # eth
 alloy-dyn-abi = "1.6.1"
 alloy-primitives = { version = "1.6.1", default-features = false, features = ["map-foldhash"] }
@@ -701,6 +704,13 @@ evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "e80df9c46a
 evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47" }
 
 [patch.crates-io]
+# risevm's revm-state 12.0.1 reads `CodeChange::new_code`, which alloy-eip7928 0.4.12 made private
+# (evm2 requires ^0.4.12). The commit is revm's `v112` tag (revm-state 12.0.1) plus a fix that reads
+# it through its accessor. revm-bytecode and revm-primitives come unchanged from the same commit, so
+# that revm-state's in-repo dependencies stay one copy each.
+revm-bytecode = { git = "ssh://git@github.com/risechain/risevm.git", rev = "ba364d5d9567bc43040c189fd19a59fb81cc8b1f" }
+revm-primitives = { git = "ssh://git@github.com/risechain/risevm.git", rev = "ba364d5d9567bc43040c189fd19a59fb81cc8b1f" }
+revm-state = { git = "ssh://git@github.com/risechain/risevm.git", rev = "ba364d5d9567bc43040c189fd19a59fb81cc8b1f" }
 # reth-core
 reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
 reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }

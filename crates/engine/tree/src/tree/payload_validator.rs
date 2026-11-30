@@ -132,8 +132,9 @@ use crate::tree::{
         StateRootUpdateHook, StateRootUpdateStream,
     },
 };
+use alloy_consensus::transaction::Recovered;
 use alloy_primitives::Address;
-use evm2::evm::{AccountInfo, Bal as EvmBal};
+use evm2::evm::{AccountInfo, Bal as EvmBal, Db};
 use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, ExecutionTimingStats};
 use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use reth_consensus::{ConsensusError, FullConsensus, ReceiptRootBloom};
@@ -144,7 +145,8 @@ use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
     BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
-    EvmEnvFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
+    EvmEnvFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, ExternalBlockExecution, OnStateHook,
+    SpecFor, StateUpdate,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
 use reth_execution_types::DecodedEvmBal;
@@ -1045,6 +1047,23 @@ where
 
         let (output, senders, built_bal) = debug_span!(target: "engine::tree", "execute_block")
             .in_scope(|| {
+                if let Some(execution) = evm_config.external_block_execution(
+                    Box::new(Db::new(StateProviderDatabase::new(&state_provider))),
+                    &env.evm_env,
+                    &execution_ctx,
+                ) {
+                    debug!(target: "engine::tree::payload_validator", "Executing block with external executor");
+                    let (output, senders) = self.execute_transactions_externally(
+                        execution?,
+                        transaction_count,
+                        handle.iter_transactions(),
+                        &receipt_tx,
+                        &executed_tx_index,
+                        state_hook,
+                    )?;
+                    return Ok((output, senders, None))
+                }
+
                 let db = StateProviderDatabase::new(state_provider);
                 let evm = if self.config.precompile_cache_disabled() {
                     evm_config.evm_with_env(db, env.evm_env)
@@ -1311,6 +1330,55 @@ where
             self.metrics.prewarm_reuse.record(reuse_stats);
         }
         Ok(senders)
+    }
+
+    /// Executes a block's transactions with an executor from
+    /// [`ConfigureEvm::external_block_execution`] and finishes the block, streaming receipts to
+    /// the receipt root task as [`Self::execute_transactions`] does.
+    ///
+    /// Prewarm results are evm2 transaction results, so this path never reuses them; prewarming
+    /// still warms the execution cache the external executor reads through.
+    fn execute_transactions_externally<Tx, Err>(
+        &self,
+        mut execution: Box<dyn ExternalBlockExecution<N> + '_>,
+        transaction_count: usize,
+        transactions: impl Iterator<Item = Result<Tx, Err>>,
+        receipt_tx: &ReceiptRootSender<N>,
+        executed_tx_index: &AtomicUsize,
+        state_hook: Option<StateRootUpdateHook>,
+    ) -> Result<(BlockExecutionOutput<N::Receipt>, Vec<Address>), BlockExecutionError>
+    where
+        Tx: ExecutableTxFor<Evm>,
+        Err: core::error::Error + Send + Sync + 'static,
+    {
+        let exec_span = debug_span!(target: "engine::tree", "execution").entered();
+        let mut senders = Vec::with_capacity(transaction_count);
+        for tx in transactions {
+            let tx = tx.map_err(BlockValidationError::other)?;
+            let signer = *tx.signer();
+            senders.push(signer);
+
+            let tx_start = Instant::now();
+            execution.execute_transaction(Recovered::new_unchecked(tx.tx(), signer))?;
+            self.metrics.record_transaction_execution(tx_start.elapsed());
+
+            // advance the shared counter so prewarm workers skip already-executed txs
+            executed_tx_index.store(senders.len(), Ordering::Relaxed);
+            if let Some(receipt) = execution.receipts().last() {
+                receipt_tx
+                    .send(IndexedReceipt::new(execution.receipts().len() - 1, receipt.clone()))
+                    .map_err(|_| BlockExecutionError::msg("receipt root task closed"))?;
+            }
+        }
+        drop(exec_span);
+
+        let post_exec_start = Instant::now();
+        let mut on_state =
+            state_hook.map(|mut hook| move |state: StateUpdate| hook.on_state(state));
+        let output =
+            execution.finish(on_state.as_mut().map(|hook| hook as &mut dyn FnMut(StateUpdate)))?;
+        self.metrics.record_post_execution(post_exec_start.elapsed());
+        Ok((output, senders))
     }
 
     /// Commits the prewarm result of the transaction at `index` instead of executing it, if the

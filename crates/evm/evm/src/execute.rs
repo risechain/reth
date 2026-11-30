@@ -883,43 +883,17 @@ where
         let Self { executor, evm_env, transactions, ctx, parent, assembler } = self;
 
         let (output, block_access_list) = executor.finish_with_block_access_list()?;
-        let block_access_list = block_access_list.map(|bal| {
-            let mut raw = Vec::new();
-            let hash = compute_block_access_list_hash_with_buf(&bal, &mut raw);
-            DecodedBal::new_unchecked(bal.into(), raw.into(), hash)
-        });
-        let block_access_list_hash = block_access_list.as_ref().map(DecodedBal::hash);
-        let hashed_state =
-            state_provider.hashed_post_state(&output.state).map_err(BlockExecutionError::other)?;
-        let (state_root, trie_updates) = match state_root(&output)? {
-            Some(precomputed) => precomputed,
-            None => state_provider
-                .state_root_with_updates(hashed_state.clone())
-                .map_err(BlockExecutionError::other)?,
-        };
-        let (transactions, senders) = transactions.into_iter().map(|tx| tx.into_parts()).unzip();
-
-        let block = assembler.assemble_block(BlockAssemblerInput {
-            evm_env,
-            execution_ctx: ctx,
-            parent,
-            transactions,
-            output: &output.result,
-            execution_state: &output.state,
-            state_provider: &state_provider,
-            state_root,
-            block_access_list_hash,
-        })?;
-        let block = RecoveredBlock::new_unhashed(block, senders);
-
-        Ok(BlockBuilderOutcome {
-            execution_result: output.result,
-            execution_state: output.state,
-            hashed_state,
-            trie_updates,
-            block,
+        assemble_built_block(
+            output,
             block_access_list,
-        })
+            evm_env,
+            ctx,
+            parent,
+            assembler,
+            transactions,
+            state_provider,
+            state_root,
+        )
     }
 
     fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
@@ -1115,17 +1089,30 @@ where
     fn execute_block_with_database_and_state_hook(
         evm_config: &Evm,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
-        database: impl DynDatabase,
-        state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
+        mut database: impl DynDatabase,
+        mut state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
     ) -> Result<
         (BlockExecutionOutput<ReceiptTy<Evm::Primitives>>, Option<BlockAccessList>),
         BlockExecutionError,
     > {
         let evm_env = evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
-        let evm = evm_config.block_executor_factory().evm_with_env(database, evm_env);
         let ctx = evm_config
             .context_for_block(block.sealed_block())
             .map_err(BlockExecutionError::other)?;
+
+        if let Some(execution) =
+            evm_config.external_block_execution(Box::new(&mut database), &evm_env, &ctx)
+        {
+            let mut execution = execution?;
+            for transaction in block.transactions_recovered() {
+                execution.execute_transaction(transaction)?;
+            }
+            let state_hook = state_hook.as_deref_mut().map(|hook| hook as &mut dyn FnMut(_));
+            // External executors build no block access list: they run pre-Amsterdam blocks only.
+            return Ok((execution.finish(state_hook)?, None))
+        }
+
+        let evm = evm_config.block_executor_factory().evm_with_env(database, evm_env);
         let mut executor = evm_config.block_executor_factory().create_executor(evm, ctx);
         if block.header().block_access_list_hash().is_some() {
             executor.enable_block_access_list_builder();
@@ -1663,6 +1650,66 @@ impl<TxEnv, T: RecoveredTx<Tx>, Tx> ExecutableTxParts<TxEnv, Tx> for WithTxEnv<T
     fn into_parts(self) -> (TxEnv, Self::Recovered) {
         (self.tx_env, self.tx)
     }
+}
+
+/// Assembles the block a builder executed: hashes its state changes, computes the state root
+/// unless `state_root` provides it, and has `assembler` build the block.
+#[expect(clippy::too_many_arguments, reason = "the parts of a finished block builder")]
+pub(crate) fn assemble_built_block<'a, F, Assembler, N>(
+    output: BlockExecutionOutput<ReceiptTy<N>>,
+    block_access_list: Option<BlockAccessList>,
+    evm_env: F::EvmEnv,
+    ctx: F::ExecutionCtx<'a>,
+    parent: &'a SealedHeader<HeaderTy<N>>,
+    assembler: &Assembler,
+    transactions: Vec<Recovered<TxTy<N>>>,
+    state_provider: impl StateProvider,
+    state_root: impl FnOnce(
+        &BlockExecutionOutput<ReceiptTy<N>>,
+    ) -> Result<Option<(B256, TrieUpdates)>, BlockExecutionError>,
+) -> Result<BlockBuilderOutcome<N>, BlockExecutionError>
+where
+    F: BlockExecutorFactory<Transaction = TxTy<N>, Receipt = ReceiptTy<N>> + 'a,
+    Assembler: BlockAssembler<F, Block = N::Block>,
+    N: NodePrimitives,
+{
+    let block_access_list = block_access_list.map(|bal| {
+        let mut raw = Vec::new();
+        let hash = compute_block_access_list_hash_with_buf(&bal, &mut raw);
+        DecodedBal::new_unchecked(bal.into(), raw.into(), hash)
+    });
+    let block_access_list_hash = block_access_list.as_ref().map(DecodedBal::hash);
+    let hashed_state =
+        state_provider.hashed_post_state(&output.state).map_err(BlockExecutionError::other)?;
+    let (state_root, trie_updates) = match state_root(&output)? {
+        Some(precomputed) => precomputed,
+        None => state_provider
+            .state_root_with_updates(hashed_state.clone())
+            .map_err(BlockExecutionError::other)?,
+    };
+    let (transactions, senders) = transactions.into_iter().map(|tx| tx.into_parts()).unzip();
+
+    let block = assembler.assemble_block(BlockAssemblerInput {
+        evm_env,
+        execution_ctx: ctx,
+        parent,
+        transactions,
+        output: &output.result,
+        execution_state: &output.state,
+        state_provider: &state_provider,
+        state_root,
+        block_access_list_hash,
+    })?;
+    let block = RecoveredBlock::new_unhashed(block, senders);
+
+    Ok(BlockBuilderOutcome {
+        execution_result: output.result,
+        execution_state: output.state,
+        hashed_state,
+        trie_updates,
+        block,
+        block_access_list,
+    })
 }
 
 #[cfg(test)]

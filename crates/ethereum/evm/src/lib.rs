@@ -248,6 +248,8 @@ mod execution;
 
 #[cfg(test)]
 mod dao_fork;
+#[cfg(feature = "risevm")]
+mod rise_execution;
 
 mod receipt;
 pub use receipt::RethReceiptBuilder;
@@ -395,6 +397,28 @@ where
             evm_env,
             cache_map,
             metrics_enabled,
+        )
+    }
+
+    #[cfg(feature = "risevm")]
+    fn external_block_execution<'a>(
+        &'a self,
+        db: alloc::boxed::Box<dyn reth_evm::DynDatabase + 'a>,
+        evm_env: &EvmEnvFor<Self>,
+        ctx: &ExecutionCtxFor<'_, Self>,
+    ) -> Option<
+        Result<
+            alloc::boxed::Box<dyn reth_evm::ExternalBlockExecution<Self::Primitives> + 'a>,
+            reth_evm::BlockExecutionError,
+        >,
+    > {
+        rise_execution::start_block(
+            self.chain_spec().as_ref(),
+            db,
+            evm_env.spec.into(),
+            &evm_env.block,
+            evm_env.version.chain_id,
+            ctx,
         )
     }
 
