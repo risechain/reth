@@ -6,4 +6,3 @@ self-hosted-runner:
     - depot-ubuntu-latest-8
     - depot-ubuntu-latest-16
     - available
-    - velia-amd64
